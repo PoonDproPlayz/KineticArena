@@ -50,7 +50,7 @@ nav:
       - Controller mixer: drive/controller-mixer.md
       - Fight replays: drive/replays.md
       - Opponent AI: drive/opponent-ai.md
-      - LAN multiplayer: drive/multiplayer.md
+      - Multiplayer: drive/multiplayer.md
   - Settings:
       - Arena and graphics: settings/arena-graphics.md
   - Help:

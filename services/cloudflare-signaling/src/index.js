@@ -1,4 +1,6 @@
-const ROOM_LIFETIME_MS = 10 * 60 * 1000;
+// Keep a session alive through a long practice match, then remove it and its
+// signaling sockets automatically.
+const ROOM_LIFETIME_MS = 6 * 60 * 60 * 1000;
 const MAX_MESSAGE_BYTES = 16 * 1024;
 const MAX_DESCRIPTION_BYTES = 12 * 1024;
 const MAX_CANDIDATE_BYTES = 4 * 1024;
@@ -45,6 +47,17 @@ function bearerToken(request) {
   const value = request.headers.get("Authorization") || "";
   const match = /^Bearer ([A-Za-z0-9_-]{40,64})$/u.exec(value);
   return match ? match[1] : "";
+}
+
+function roomToken(request) {
+  const bearer = bearerToken(request);
+  if (bearer) return bearer;
+  const protocols = request.headers.get("Sec-WebSocket-Protocol") || "";
+  for (const protocol of protocols.split(",")) {
+    const match = /^kineticarena-auth\.([A-Za-z0-9_-]{40,64})$/u.exec(protocol.trim());
+    if (match) return match[1];
+  }
+  return "";
 }
 
 function validSignalMessage(message) {
@@ -156,7 +169,7 @@ export class SignalingRoom {
     const role = url.searchParams.get("role");
     if (role !== "host" && role !== "guest")
       return errorResponse(400, "Role must be host or guest.");
-    const token = bearerToken(request);
+    const token = roomToken(request);
     if (!token) return errorResponse(401, "A room access token is required.");
 
     const room = await this.ctx.storage.get("room");

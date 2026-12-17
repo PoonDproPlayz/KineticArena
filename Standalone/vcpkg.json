@@ -1,0 +1,7 @@
+{
+  "name": "kineticarena",
+  "version-string": "1.1.0",
+  "dependencies": [
+    "libdatachannel"
+  ]
+}

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <map>
 #include <string>
@@ -236,6 +237,15 @@ class FusionBundle {
   double BotRotationDegrees() const { return bot_rotation_degrees_; }
 
  private:
+  struct WeaponDragCalculationResult {
+    int assembly_index = -1;
+    uint64_t generation = 0;
+    uint64_t input_signature = 0;
+    double coefficient = 0.0;
+    std::string error;
+  };
+  void StartWeaponDragCalculation(int assembly_index);
+  void PollWeaponDragCalculation();
   void DrawPart(size_t index);
   void DrawTree(const std::vector<std::string>& parent);
   std::string SetupJson() const;
@@ -271,6 +281,11 @@ class FusionBundle {
   std::mutex dialog_mutex_;
   std::string pending_path_;
   bool memory_loaded_ = false;
+  uint64_t drag_calculation_generation_ = 0;
+  std::future<WeaponDragCalculationResult> drag_calculation_future_;
+  bool drag_calculation_running_ = false;
+  int drag_calculation_status_assembly_ = -1;
+  std::string drag_calculation_status_;
   bool LoadContent(const std::string& manifest_json,
                    const std::filesystem::path& root,
                    const std::map<std::string, std::vector<unsigned char>>* meshes,

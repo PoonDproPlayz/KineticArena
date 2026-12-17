@@ -1,70 +1,83 @@
 ---
-title: LAN Multiplayer Combat Robot Simulator
-description: 'Host or join a KineticArena combat robot practice match over a local network, configure the host, and connect another player.'
+title: KineticArena Multiplayer
+description: 'Host combat robot simulator practice matches on a local network or connect over the internet using direct WebRTC peer-to-peer networking.'
 ---
 
-# LAN multiplayer practice matches
+# Multiplayer practice matches
 
-LAN multiplayer connects two KineticArena instances directly. The host runs the
-MuJoCo simulation; the joining player sends control input and receives physics
-snapshots. It currently supports one joining player and requires a reachable
-network route between the computers.
+Two KineticArena players can load their own configured Fusion bots and fight in
+one shared MuJoCo simulation. The host runs the physics; the joining player
+sends controls and receives physics snapshots. Each player drives with W/A/S/D
+and Space.
 
-## Before the match
+## Internet match setup
 
-Both players should load and apply a file-backed Fusion bot. The host's bot
-package is sent to the guest during connection; the guest does not need a copy
-of the host's Fusion bundle on disk.
+The project owner deploys the free Cloudflare signaling Worker once. Players do
+not need Cloudflare accounts or a separate networking app.
 
-## Host a match
+1. Open **Multiplayer** and choose **Internet · direct P2P**.
+2. The owner chooses **Set up online service**, signs in to Cloudflare in the
+   browser, and approves the Worker deployment.
+3. Return to KineticArena and choose **Reload** beside the Worker URL if it did
+   not fill in automatically.
+4. The host chooses **Create online match** and shares the displayed invite code
+   privately. The code contains the room access secret and session key.
+5. The other player pastes that code into **Paste online invite code**, then
+   chooses **Join online match**. The code includes the Worker address, so the
+   joining player does not have to deploy the service or enter its URL.
 
-1. Open **LAN Multiplayer** from Home or Drive.
-2. Keep the default port `29811`, then choose **Host match**.
-3. Share the displayed session key, port, and the host computer's local IPv4
-   address. In PowerShell, `ipconfig` shows the active Wi-Fi or Ethernet
-   address.
-4. If Windows asks, allow KineticArena through the firewall on private networks.
+Both players need a bot loaded from a local Fusion manifest before starting.
+The room invite expires after six hours. Share it privately; it includes the
+room access token and session encryption key. End/reset the match to return to
+the original configured bots.
 
-## Join a match
+The Worker uses Cloudflare Durable Objects on the Workers Free plan. Free usage
+has daily request and storage quotas; if the account exceeds them, room setup or
+signaling can stop until the quota resets. See [Cloudflare's Durable Objects
+pricing and limits](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
-1. Open **LAN Multiplayer** on the second computer.
-2. Enter the host's IPv4 address, port, and session key.
-3. Choose **Join match** and wait for both apps to report ready.
+## What goes over the internet
 
-Each player uses W/A/S/D and Space for their own robot. On one computer, only
-the focused KineticArena window reads local keyboard/gamepad input. Drive telemetry
-shows the local player's weapon and wheel RPM. Axis visibility is local to each
-player's own bot.
+The Cloudflare Worker forwards only the short connection negotiation messages.
+After ICE finds a direct route, the encrypted WebRTC data channel carries the
+bot packages, controls, and physics snapshots directly between the players.
+The Worker does not run the simulation or relay the fight traffic.
 
-## Test on one computer
+The current setup uses free STUN for direct UDP connectivity and has no TURN
+relay. It avoids router port forwarding when the networks allow direct
+connectivity, but it cannot connect every network pair. Strict NAT or
+carrier-grade NAT, VPNs, and firewalls that block UDP can prevent a direct route.
+If setup times out with a direct-route error, try another network such as a
+home connection or phone hotspot. A TURN relay would be needed for broader
+network coverage and may cost money.
 
-Open KineticArena twice. In the first window, host the match. In the second, join
-using `127.0.0.1`, port `29811`, and the same session key. Load a local bot in
-both windows before connecting.
+## Local network match
+
+1. Open **Multiplayer** and choose **Local network**.
+2. The host keeps the default TCP port `29811`, enters a session key, then
+   chooses **Host match**.
+3. Share the host's local IPv4 address, port, and session key. In PowerShell,
+   `ipconfig` shows the active Wi-Fi or Ethernet address.
+4. The guest enters the same address, port, and key, then chooses **Join match**.
+5. If Windows asks, allow KineticArena through the firewall on private networks.
+
+## Testing
+
+LAN testing can run two KineticArena windows on one computer. Host in one, then
+join `127.0.0.1` on the other using the same key and port.
+
+For an internet test, use two computers on separate networks, such as home
+Wi-Fi and a phone hotspot. Hosting and joining from the same PC does not test
+whether two independent NATs can connect.
 
 ## Privacy and limits
 
-The bot package uses an AES-GCM encrypted TCP connection and is loaded into
-memory instead of extracted to a folder. Temporary package buffers are cleared
-after model loading. The running physics model still contains geometry needed
-to render and simulate the bot, so a determined peer could inspect process
-memory or reconstruct geometry. This is not a guarantee of CAD secrecy or an
-anti-cheat system.
+Session data uses an AES-GCM application key and WebRTC's encrypted transport.
+The host receives the joining player's bot package to build a matching model;
+the guest receives the host's package. Geometry is loaded into memory rather
+than extracted, but this is not a guarantee of CAD secrecy or anti-cheat. A
+determined peer could inspect geometry from process memory or the rendered bot.
 
-There is no internet relay, NAT traversal, router port-forwarding setup, or host
-migration. The two computers must be able to connect directly over the LAN or
-another network with a route between them.
-
-## Online service setup status
-
-The multiplayer window includes **Set up online service**. It opens the bundled
-one-time Cloudflare Worker deployment flow; the project owner creates or signs
-in to a free Cloudflare account in the browser and approves deployment. Node.js
-is installed through WinGet if it is missing. Players will not need Cloudflare
-accounts once an online transport is available.
-
-This setup currently deploys only the signaling Worker. KineticArena's match
-connection is still TCP and only works when the computers can reach each other
-directly. Internet host/join codes are not available until the WebRTC data
-channel transport is implemented. The in-app message calls this out so deploying
-the service is not mistaken for enabling WAN matches.
+The host is authoritative for physics. There is no host migration or TURN
+fallback. If a direct online connection cannot be established, use LAN or a
+network that allows direct UDP connectivity.

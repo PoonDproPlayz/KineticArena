@@ -35,7 +35,9 @@ if ($deployExitCode -ne 0) { throw "Cloudflare deployment failed." }
 $outputText = $deployOutput -join "`n"
 $endpointMatch = [regex]::Match($outputText, 'https://[A-Za-z0-9.-]+\.workers\.dev')
 if ($endpointMatch.Success) {
-  $endpointPath = Join-Path $PSScriptRoot "worker-url.txt"
+  $settingsDirectory = Join-Path $env:APPDATA 'CombatSim\CombatSim'
+  New-Item -ItemType Directory -Path $settingsDirectory -Force | Out-Null
+  $endpointPath = Join-Path $settingsDirectory 'worker-url.txt'
   [System.IO.File]::WriteAllText($endpointPath, $endpointMatch.Value + [Environment]::NewLine)
   Write-Host "Worker URL saved to $endpointPath"
 }

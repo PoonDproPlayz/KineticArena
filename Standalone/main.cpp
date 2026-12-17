@@ -48,6 +48,41 @@ constexpr double pi = 3.14159265358979323846;
 constexpr double drive_command_ramp_seconds = 0.30;
 using json = nlohmann::json;
 
+struct PhysicsQualityPreset {
+  const char* name;
+  double timestep_seconds;
+  int solver_iterations;
+  int line_search_iterations;
+  const char* description;
+};
+
+constexpr std::array<PhysicsQualityPreset, 3> physics_quality_presets{{
+  {"Performance", 0.0010, 60, 20,
+   "1000 Hz, 60 solver iterations. Fastest option; fast impacts may be less accurate."},
+  {"Balanced", 0.0006, 80, 30,
+   "About 1667 Hz, 80 solver iterations. A middle ground for speed and contact detail."},
+  {"High accuracy", 0.0004, 100, 50,
+   "2500 Hz, 100 solver iterations. Current default, with the most detailed contacts."}
+}};
+
+void apply_physics_quality(mjModel* model, int quality) {
+  if (!model) return;
+  const auto& preset = physics_quality_presets[
+    std::clamp(quality, 0, int(physics_quality_presets.size()) - 1)];
+  model->opt.timestep = preset.timestep_seconds;
+  model->opt.iterations = preset.solver_iterations;
+  model->opt.ls_iterations = preset.line_search_iterations;
+}
+
+// Show exactly one render-only CAD LOD group. Collision geoms stay in group 5
+// and keep their original mesh IDs at every level.
+void apply_cad_mesh_quality(mjvOption& options, int quality) {
+  quality = std::clamp(quality, 0, 2);
+  options.geomgroup[1] = quality == 0;
+  options.geomgroup[2] = quality == 1;
+  options.geomgroup[3] = quality == 2;
+}
+
 // Runtime flow: resolve the stock model, load app and bot settings, compile the
 // MuJoCo model, then run input, physics, rendering, and page UI in the main loop.
 std::filesystem::path standalone_source_dir() {
@@ -101,6 +136,41 @@ bool launch_signaling_service_setup(std::string& error) {
     return false;
   }
   return true;
+}
+
+std::filesystem::path signaling_worker_url_file() {
+  char* preference_path = SDL_GetPrefPath("CombatSim", "CombatSim");
+  if (!preference_path) return {};
+  const std::filesystem::path path =
+    std::filesystem::path(preference_path) / "worker-url.txt";
+  SDL_free(preference_path);
+  return path;
+}
+
+std::string load_signaling_worker_url() {
+  const auto read_url = [](const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::string url;
+    if (file && std::getline(file, url)) {
+      while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back())))
+        url.pop_back();
+      const size_t first = url.find_first_not_of(" \t\r\n");
+      if (first != std::string::npos) url.erase(0, first);
+      if (url.rfind("https://", 0) == 0) return url;
+    }
+    return std::string();
+  };
+  std::string saved = read_url(signaling_worker_url_file());
+  if (!saved.empty()) return saved;
+  auto directory = executable_directory();
+  for (int depth = 0; depth < 9 && !directory.empty(); ++depth) {
+    saved = read_url(directory / "services" / "cloudflare-signaling" / "worker-url.txt");
+    if (!saved.empty()) return saved;
+    const auto parent = directory.parent_path();
+    if (parent == directory) break;
+    directory = parent;
+  }
+  return {};
 }
 
 std::filesystem::path replay_storage_directory() {
@@ -361,6 +431,7 @@ struct InputMixer {
   int channel_count = 3;
   int capture_channel = -1;  // Temporary input-detection state; never persisted.
   std::string capture_output_key;  // Target output for a pending direct mapping.
+  std::array<Sint16, 64> capture_axis_baseline{};
   std::string preferred_guid;
   std::array<InputChannel, max_input_channels> channels{};
   std::map<std::string, std::array<float, max_input_channels>> outputs;
@@ -1576,6 +1647,13 @@ void refresh_joystick(SDL_Joystick*& joystick, SDL_JoystickID& instance_id,
       selected = &devices.front();
     }
   }
+  // A saved controller GUID can disappear after changing USB mode, ports, or
+  // Windows drivers. Recover automatically when there is only one candidate.
+  if (!selected && !mixer.preferred_guid.empty() &&
+      mixer.preferred_guid != "none" && devices.size() == 1) {
+    selected = &devices.front();
+    mixer.preferred_guid = selected->guid;
+  }
   if (selected && joystick && instance_id == selected->id) return;
   if (joystick) SDL_CloseJoystick(joystick);
   joystick = nullptr;
@@ -1615,6 +1693,19 @@ std::array<float, max_input_channels> read_input_channels(
     values[i] = value;
   }
   return values;
+}
+
+void begin_mixer_capture(InputMixer& mixer, SDL_Joystick* joystick,
+                         int input_index, std::string output_key = {}) {
+  mixer.capture_channel = input_index;
+  mixer.capture_output_key = std::move(output_key);
+  mixer.capture_axis_baseline.fill(0);
+  if (!joystick) return;
+  SDL_UpdateJoysticks();
+  const int axis_count = std::min(SDL_GetNumJoystickAxes(joystick),
+                                  int(mixer.capture_axis_baseline.size()));
+  for (int axis = 0; axis < axis_count; ++axis)
+    mixer.capture_axis_baseline[axis] = SDL_GetJoystickAxis(joystick, axis);
 }
 
 struct MixerOutputDescriptor {
@@ -1733,6 +1824,7 @@ void draw_mixer_dialog(InputMixer& mixer, SDL_Joystick*& joystick,
                        SDL_JoystickID& joystick_id, const Controls& controls,
                        const std::string& model_key,
                        const std::string& model_name) {
+  SDL_UpdateJoysticks();
   bool changed = false;
   const auto devices = joystick_devices();
   const auto outputs = mixer_outputs(controls);
@@ -1793,12 +1885,51 @@ void draw_mixer_dialog(InputMixer& mixer, SDL_Joystick*& joystick,
       ? "Plug in a USB controller, then choose it here."
       : "Choose a connected controller from the list.");
   }
+  if (ImGui::CollapsingHeader("Live device axes (raw)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::TextDisabled("Unmapped SDL axis values, before reverse or deadzone.");
+    if (!joystick) {
+      ImGui::TextColored(ui_amber, "No selected controller; raw axes are unavailable.");
+    } else {
+      const int axis_count = std::max(0, SDL_GetNumJoystickAxes(joystick));
+      if (axis_count == 0) {
+        ImGui::TextColored(ui_amber,
+          "CombatSim sees no axes on this controller. Check the selected USB device.");
+      } else {
+        const int shown_axes = std::min(axis_count, 64);
+        if (axis_count < 2)
+          ImGui::TextColored(ui_amber,
+            "This device exposes only %d axis to CombatSim, so Axis 2 is unavailable.",
+            axis_count);
+        else if (axis_count > shown_axes)
+          ImGui::TextDisabled("Showing the first %d of %d axes.", shown_axes, axis_count);
+        for (int axis = 0; axis < shown_axes; ++axis) {
+          const Sint16 raw = SDL_GetJoystickAxis(joystick, axis);
+          const float value = raw < 0 ? float(raw) / 32768.0f : float(raw) / 32767.0f;
+          char value_label[48]{};
+          std::snprintf(value_label, sizeof(value_label), "%+.3f  (%d)", value,
+                        int(raw));
+          ImGui::PushID(8000 + axis);
+          ImGui::Text("Axis %d", axis + 1);
+          ImGui::SameLine();
+          ImGui::SetNextItemWidth(-1.0f);
+          ImGui::ProgressBar((value + 1.0f) * 0.5f, ImVec2(-1.0f, 15.0f),
+                             value_label);
+          ImGui::PopID();
+        }
+      }
+    }
+  }
   if (ImGui::Checkbox("Use controller mapping", &mixer.enabled)) changed = true;
   ImGui::PushTextWrapPos(0.0f);
   ImGui::TextDisabled("This can drive motors and weapon; keyboard stays available when disabled.");
   ImGui::PopTextWrapPos();
+  if (joystick && !mixer.enabled)
+    ImGui::TextColored(ui_amber,
+      "Radio detected, but controller mapping is off. Enable it to drive the bot.");
   if (mixer.enabled && !joystick)
     ImGui::TextColored(ui_amber, "Controller mapping is enabled, but no controller is connected.");
+  if (!joystick)
+    ImGui::TextDisabled("OpenTX radios must connect as USB Joystick (HID), not Storage or Serial.");
 
   ImGui::SeparatorText("2  SET UP STICKS AND BUTTONS");
   ImGui::TextWrapped("Each input is one stick axis or button. Use Detect, then move the control you want.");
@@ -1827,8 +1958,12 @@ void draw_mixer_dialog(InputMixer& mixer, SDL_Joystick*& joystick,
     ImGui::BeginDisabled(!joystick);
     if (ImGui::Button(is_listening ? "Cancel detection" : "Detect this input",
                       ImVec2(-1.0f, 0.0f))) {
-      mixer.capture_channel = is_listening ? -1 : i;
-      mixer.capture_output_key.clear();
+      if (is_listening) {
+        mixer.capture_channel = -1;
+        mixer.capture_output_key.clear();
+      } else {
+        begin_mixer_capture(mixer, joystick, i);
+      }
     }
     ImGui::EndDisabled();
     if (!joystick && ImGui::IsItemHovered())
@@ -1887,14 +2022,24 @@ void draw_mixer_dialog(InputMixer& mixer, SDL_Joystick*& joystick,
     auto& channel = mixer.channels[mixer.capture_channel];
     bool detected = false;
     const int axis_count = SDL_GetNumJoystickAxes(joystick);
-    for (int axis = 0; axis < axis_count; ++axis) {
-      const float value = float(SDL_GetJoystickAxis(joystick, axis)) / 32768.0f;
-      if (std::abs(value) >= 0.62f) {
-        channel.button = false;
-        channel.source_index = axis;
-        detected = true;
-        break;
+    int moved_axis = -1;
+    int largest_axis_delta = 0;
+    for (int axis = 0; axis < std::min(axis_count,
+                                       int(mixer.capture_axis_baseline.size())); ++axis) {
+      const int current = SDL_GetJoystickAxis(joystick, axis);
+      const int delta = std::abs(current - int(mixer.capture_axis_baseline[axis]));
+      if (delta > largest_axis_delta) {
+        largest_axis_delta = delta;
+        moved_axis = axis;
       }
+    }
+    // Detect motion relative to the value at button press. Absolute thresholds
+    // miss radios whose channel outputs are scaled or whose stick is off-center.
+    constexpr int axis_motion_threshold = 3277;  // 10% of the signed axis range.
+    if (moved_axis >= 0 && largest_axis_delta >= axis_motion_threshold) {
+      channel.button = false;
+      channel.source_index = moved_axis;
+      detected = true;
     }
     if (!detected) {
       const int button_count = SDL_GetNumJoystickButtons(joystick);
@@ -1912,11 +2057,13 @@ void draw_mixer_dialog(InputMixer& mixer, SDL_Joystick*& joystick,
         map_output_to_detected_input(mixer, mixer.capture_output_key,
                                      mixer.capture_channel);
         mixer.capture_output_key.clear();
+        mixer.enabled = true;
       }
       changed = true;
       mixer.capture_channel = -1;
     } else {
-      ImGui::TextColored(ui_amber, "Move one stick fully or press one button to detect it.");
+      ImGui::TextColored(ui_amber,
+        "Move one control more than 10%% from its starting position, or press a button.");
     }
   }
   ImGui::PushTextWrapPos(0.0f);
@@ -1971,8 +2118,7 @@ void draw_mixer_dialog(InputMixer& mixer, SDL_Joystick*& joystick,
         mixer.capture_channel = -1;
         mixer.capture_output_key.clear();
       } else {
-        mixer.capture_channel = output_slot;
-        mixer.capture_output_key = selected_output->key;
+        begin_mixer_capture(mixer, joystick, output_slot, selected_output->key);
       }
     }
     ImGui::EndDisabled();
@@ -4912,6 +5058,7 @@ int main(int argc, char** argv) {
     mj_deleteModel(model);
     return valid ? 0 : 1;
   }
+  apply_physics_quality(model, app_settings.physics_quality);
 #if defined(COMBATSIM_USE_FILAMENT)
   apply_filament_material_defaults(model);
 #endif
@@ -4978,6 +5125,7 @@ int main(int argc, char** argv) {
   if (migrate_legacy_drive_mixes(input_mixer, controls))
     save_mixer_settings(input_mixer, active_mixer_profile_key);
   std::string graphics_status;
+  std::string physics_quality_status;
   if (app_settings.renderer != default_renderer_id) {
     const std::filesystem::path player_manifest = bundle.HasBundle() &&
         !bundle.IsMemoryLoaded() ? bundle.ManifestPath() : std::filesystem::path{};
@@ -5019,6 +5167,7 @@ int main(int argc, char** argv) {
   mjvOption options; mjv_defaultOption(&options);
   options.geomgroup[4] = arena_bundle.HasBundle() ? 0 : 1;
   options.geomgroup[5] = 0;  // Imported collision meshes are opt-in in the CAD view.
+  apply_cad_mesh_quality(options, app_settings.mesh_quality);
   mjvScene scene; mjv_defaultScene(&scene); mjv_makeScene(model, &scene, 2000);
   mjvScene replay_scene; mjv_defaultScene(&replay_scene);
   mjModel* replay_model = nullptr;
@@ -5142,7 +5291,7 @@ int main(int argc, char** argv) {
   ImGui_ImplOpenGL3_Init("#version 330");
 
   enum class AppScreen { Home, Drive, Replay, Configure, Settings };
-  enum class SettingsSection { Arena, Graphics };
+  enum class SettingsSection { Arena, Graphics, Simulation };
   enum class GizmoMode { Move, Rotate };
   AppScreen screen = AppScreen::Home;
   SettingsSection settings_section = SettingsSection::Arena;
@@ -5279,6 +5428,13 @@ int main(int argc, char** argv) {
   char lan_address[256] = "127.0.0.1";
   char lan_port_text[16] = "29811";
   char lan_passphrase[65]{};
+  char signaling_worker_url[512]{};
+  char wan_join_code[768]{};
+  char wan_host_code[768]{};
+  bool online_mode = false;
+  const std::string saved_signaling_worker_url = load_signaling_worker_url();
+  std::snprintf(signaling_worker_url, sizeof(signaling_worker_url), "%s",
+                saved_signaling_worker_url.c_str());
   std::string generated_passphrase;
   LanSession::GeneratePassphrase(generated_passphrase);
   std::snprintf(lan_passphrase, sizeof(lan_passphrase), "%s", generated_passphrase.c_str());
@@ -5337,6 +5493,7 @@ int main(int argc, char** argv) {
 #if defined(COMBATSIM_USE_FILAMENT)
     apply_filament_material_defaults(next_model);
 #endif
+    apply_physics_quality(next_model, app_settings.physics_quality);
     apply_arena_size(next_model, app_settings.arena_size_m);
     apply_arena_spawn_layout(next_model, next_data, app_settings.spawn_layout,
                              app_settings.arena_size_m, &app_settings);
@@ -5345,6 +5502,7 @@ int main(int argc, char** argv) {
     mjr_freeContext(&context); mjv_freeScene(&scene);
     mj_deleteData(data); mj_deleteModel(model);
     model = next_model; data = next_data;
+    apply_cad_mesh_quality(options, app_settings.mesh_quality);
     gizmo_drag_active = false; gizmo_drag_axis = -1;
     model->vis.quality.offsamples = 0;
     mjv_makeScene(model, &scene, 2000); make_render_context(model, &context);
@@ -5501,7 +5659,7 @@ int main(int argc, char** argv) {
       else
         opponent_bundle.Clear();
       if (player_restored) rebuild_configured_model(false);
-      else runtime_error = "LAN ended, but the original player bundle could not be restored.";
+      else runtime_error = "Match ended, but the original player bundle could not be restored.";
     }
     wipe_package(local_client_package);
     previous_player_manifest.clear();
@@ -5684,7 +5842,7 @@ int main(int argc, char** argv) {
           lan_bundle_swapped = true;
         }
         if (received && !opponent_bundle.LoadSessionPackage(local_client_package)) {
-          runtime_error = "Your bot could not be loaded into the LAN model: " +
+          runtime_error = "Your bot could not be loaded into the shared match model: " +
             opponent_bundle.Error();
           received = false;
         }
@@ -5741,7 +5899,7 @@ int main(int argc, char** argv) {
       if (lan.TakeLatestSnapshot(snapshot)) {
         if (snapshot.qpos.size() != size_t(model->nq) ||
             snapshot.qvel.size() != size_t(model->nv)) {
-          runtime_error = "LAN model state does not match the host model.";
+          runtime_error = "The received simulation state does not match the host model.";
           paused = true;
           lan.Stop();
         } else {
@@ -5754,7 +5912,8 @@ int main(int argc, char** argv) {
     }
     if (lan.GetState() == LanSession::State::Failed) {
       if (lan_match_started) paused = true;
-      if (!lan.Error().empty()) runtime_error = "LAN session: " + lan.Error();
+      if (!lan.Error().empty()) runtime_error =
+        std::string(lan.IsWanTransport() ? "Online session: " : "LAN session: ") + lan.Error();
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -6148,7 +6307,7 @@ int main(int argc, char** argv) {
           ui_violet, false, [&] { mixer_popup_requested = true; });
       menu_item("##menu_settings", "04", "SETTINGS", "Arena layout, lighting and graphics",
           ui_amber, false, [&] { screen = AppScreen::Settings; paused = true; });
-      menu_item("##menu_lan", "05", "LAN MULTIPLAYER", "Host a match or join another bot on your network",
+      menu_item("##menu_lan", "05", "MULTIPLAYER", "Host on your network or connect online",
           ui_coral, false, [&] { lan_popup_requested = true; });
 
       if (!compact_home) {
@@ -6267,6 +6426,15 @@ int main(int argc, char** argv) {
                           ImVec4(0.20f, 0.39f, 0.47f, 1.0f));
       if (ImGui::Button("Graphics settings", ImVec2(170.0f, 36.0f)))
         settings_section = SettingsSection::Graphics;
+      pop_button_palette();
+      ImGui::SameLine();
+      push_button_palette(settings_section == SettingsSection::Simulation
+                              ? ImVec4(0.24f, 0.43f, 0.64f, 1.0f)
+                              : ImVec4(0.16f, 0.20f, 0.26f, 1.0f),
+                          ImVec4(0.30f, 0.48f, 0.68f, 1.0f),
+                          ImVec4(0.20f, 0.39f, 0.47f, 1.0f));
+      if (ImGui::Button("Simulation settings", ImVec2(170.0f, 36.0f)))
+        settings_section = SettingsSection::Simulation;
       pop_button_palette();
       ImGui::Separator();
       if (settings_section == SettingsSection::Arena) {
@@ -6416,7 +6584,7 @@ int main(int argc, char** argv) {
       if (arena_bundle.HasBundle()) ImGui::EndDisabled();
       if (spawn_locked) ImGui::EndDisabled();
       if (spawn_locked)
-        ImGui::TextDisabled("Arena settings are locked while a LAN match is connected.");
+        ImGui::TextDisabled("Arena settings are locked while a multiplayer match is connected.");
       if (arena_size_changed) {
         app_settings.arena_size_m = float(clamp_arena_size_m(app_settings.arena_size_m));
         app_settings.arena_width_m = app_settings.arena_depth_m = app_settings.arena_size_m;
@@ -6455,7 +6623,7 @@ int main(int argc, char** argv) {
       }
       if (layout_locked) ImGui::EndDisabled();
       if (spawn_locked)
-        ImGui::TextDisabled("Spawn layout is locked while a LAN model is loaded.");
+        ImGui::TextDisabled("Spawn layout is locked while a multiplayer model is loaded.");
       if (spawn_changed) {
         save_app_settings(app_settings);
         apply_arena_spawn_layout(model, data, app_settings.spawn_layout,
@@ -6521,7 +6689,7 @@ int main(int argc, char** argv) {
                                    app_settings.arena_size_m, &app_settings);
         }
       }
-      } else {
+      } else if (settings_section == SettingsSection::Graphics) {
       ImGui::TextColored(ui_blue, "GRAPHICS SETTINGS");
       ImGui::TextDisabled("Renderer changes restart CombatSim and reopen the current model.");
       ImGui::SeparatorText("Renderer");
@@ -6589,8 +6757,26 @@ int main(int argc, char** argv) {
           : "Filament build is missing. Run Standalone\\build_filament.ps1 first.");
       }
       if (lan_connected || lan_bundle_swapped)
-        ImGui::TextDisabled("Renderer switching is unavailable during a LAN match.");
+        ImGui::TextDisabled("Renderer switching is unavailable during a multiplayer match.");
       if (!graphics_status.empty()) ImGui::TextColored(ui_red, "%s", graphics_status.c_str());
+      ImGui::SeparatorText("CAD mesh detail");
+      int mesh_quality = std::clamp(app_settings.mesh_quality, 0, 2);
+      ImGui::SetNextItemWidth(std::min(480.0f, panel_width - 40.0f));
+      if (ImGui::SliderInt("Mesh quality", &mesh_quality, 0, 2)) {
+        app_settings.mesh_quality = mesh_quality;
+        apply_cad_mesh_quality(options, mesh_quality);
+      }
+      if (ImGui::IsItemDeactivatedAfterEdit() && !save_app_settings(app_settings))
+        graphics_status = "Could not save the mesh quality setting.";
+      const char* mesh_quality_description = mesh_quality == 0
+        ? "Aggressively simplifies the rendered CAD meshes for both bots."
+        : mesh_quality == 1
+          ? "Moderately simplifies both bots' rendered CAD meshes."
+          : "Shows the original CAD meshes at full detail.";
+      ImGui::Text("Detail: %s", mesh_quality == 0 ? "Low" : mesh_quality == 1 ? "Medium" : "High");
+      ImGui::TextWrapped("%s This changes render meshes only; original collision meshes and physics frequency stay unchanged.",
+                         mesh_quality_description);
+      ImGui::Text("Physics rate: %.0f Hz", 1.0 / model->opt.timestep);
       ImGui::SeparatorText("Arena lighting");
       bool lighting_changed = false;
       ImGui::SetNextItemWidth(std::min(480.0f, panel_width - 40.0f));
@@ -6615,6 +6801,33 @@ int main(int argc, char** argv) {
       }
       ImGui::Separator();
       ImGui::TextColored(ui_green, "Arena floor opacity: 100%%");
+      } else {
+        ImGui::TextColored(ui_blue, "SIMULATION QUALITY");
+        ImGui::TextWrapped("Lower quality uses fewer physics steps and solver iterations per simulated second. It can improve speed on slower PCs, with less reliable contacts during fast impacts.");
+        int selected_quality = std::clamp(app_settings.physics_quality, 0,
+          int(physics_quality_presets.size()) - 1);
+        ImGui::SetNextItemWidth(std::min(480.0f, panel_width - 40.0f));
+        if (ImGui::BeginCombo("Physics detail",
+                              physics_quality_presets[selected_quality].name)) {
+          for (int quality = 0; quality < int(physics_quality_presets.size()); ++quality) {
+            const bool selected = selected_quality == quality;
+            if (ImGui::Selectable(physics_quality_presets[quality].name, selected)) {
+              app_settings.physics_quality = quality;
+              apply_physics_quality(model, quality);
+              accumulator = 0.0;
+              physics_quality_status = save_app_settings(app_settings)
+                ? std::string{} : "Could not save the physics quality setting.";
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+          }
+          ImGui::EndCombo();
+        }
+        const auto& quality = physics_quality_presets[selected_quality];
+        ImGui::TextWrapped("%s", quality.description);
+        ImGui::Text("Current solver: %.0f Hz  |  %d iterations",
+                    1.0 / model->opt.timestep, model->opt.iterations);
+        if (!physics_quality_status.empty())
+          ImGui::TextColored(ui_red, "%s", physics_quality_status.c_str());
       }
       if (ImGui::Button("Back to Home", ImVec2(150.0f, 36.0f))) {
         screen = AppScreen::Home;
@@ -6758,9 +6971,9 @@ int main(int argc, char** argv) {
           ImGui::TextDisabled("You drive your bot with WASD; guest uses WASD for theirs.");
         else
           ImGui::TextDisabled("You drive your bot with WASD and Space. Host runs physics.");
-        if (ImGui::Button("End LAN match", ImVec2(280.0f, 34.0f)))
+        if (ImGui::Button("End match", ImVec2(280.0f, 34.0f)))
           end_lan_session();
-      } else if (ImGui::Button("LAN multiplayer", ImVec2(280.0f, 38.0f))) {
+      } else if (ImGui::Button("Multiplayer", ImVec2(280.0f, 38.0f))) {
         lan_popup_requested = true;
       }
       ImGui::Text("Simulation time  %.2f s", data->time);
@@ -7348,25 +7561,30 @@ int main(int argc, char** argv) {
     }
     if (lan_popup_requested) {
       lan_popup_open = true;
-      ImGui::OpenPopup("LAN multiplayer");
+      ImGui::OpenPopup("Multiplayer");
     }
     if (lan_popup_open) {
       ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
                               ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-      ImGui::SetNextWindowSize(ImVec2(std::min(660.0f, display.x - 36.0f),
-                                      std::min(590.0f, display.y - 36.0f)),
+      ImGui::SetNextWindowSize(ImVec2(std::min(700.0f, display.x - 36.0f),
+                                      std::min(720.0f, display.y - 36.0f)),
                                ImGuiCond_Appearing);
       ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.075f, 0.09f, 0.12f, 0.99f));
       ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.30f, 0.39f, 0.47f, 1.0f));
-      if (ImGui::BeginPopupModal("LAN multiplayer", &lan_popup_open,
-          ImGuiWindowFlags_NoCollapse)) {
-        ImGui::TextColored(ui_coral, "PEER-TO-PEER LAN MATCH");
-        ImGui::TextWrapped("Both players load their own configured Fusion bot. Each player uses W/A/S/D and Space for their own bot. The host runs MuJoCo; the joining player sends controls and receives live physics state.");
-        ImGui::Separator();
+      if (ImGui::BeginPopupModal("Multiplayer", &lan_popup_open,
+          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
         const LanSession::State session_state = lan.GetState();
         const bool can_start = session_state == LanSession::State::Idle ||
           session_state == LanSession::State::Stopped ||
           session_state == LanSession::State::Failed;
+        ImGui::TextColored(ui_coral, "PEER-TO-PEER MATCH");
+        ImGui::BeginDisabled(!can_start);
+        if (ImGui::RadioButton("Local network", !online_mode)) online_mode = false;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Internet · direct P2P", online_mode)) online_mode = true;
+        ImGui::EndDisabled();
+        ImGui::TextWrapped("Both players load their own configured Fusion bot. Each player uses W/A/S/D and Space for their own bot. The host runs MuJoCo; the joining player sends controls and receives live physics state.");
+        ImGui::Separator();
         if (!bundle.HasBundle()) {
           ImGui::TextColored(ui_amber, "Load and apply a player bot in Configure before starting a match.");
         } else if (bundle.ManifestPath().empty()) {
@@ -7374,75 +7592,169 @@ int main(int argc, char** argv) {
         } else {
           ImGui::TextColored(ui_green, "Local bot ready: %d CAD bodies", bundle.PartCount());
         }
-        ImGui::SetNextItemWidth(300.0f);
-        ImGui::InputText("Host IPv4 / name", lan_address, sizeof(lan_address));
-        ImGui::SetNextItemWidth(140.0f);
-        ImGui::InputText("TCP port", lan_port_text, sizeof(lan_port_text));
-        ImGui::SetNextItemWidth(350.0f);
-        ImGui::InputText("Session key (share privately)", lan_passphrase,
-                         sizeof(lan_passphrase));
-        if (lan.GetRole() == LanSession::Role::Host) {
-          ImGui::SameLine();
-          if (ImGui::SmallButton("Copy key")) SDL_SetClipboardText(lan_passphrase);
-        }
         const unsigned long requested_port = std::strtoul(lan_port_text, nullptr, 10);
         const bool valid_port = requested_port > 0 && requested_port <= 65535;
         const bool local_ready = bundle.HasBundle() && !bundle.ManifestPath().empty() &&
           !bundle.IsMemoryLoaded() && !lan_bundle_swapped;
-        ImGui::BeginDisabled(!can_start || !local_ready || !valid_port);
-        if (ImGui::Button("Host match", ImVec2(150.0f, 38.0f))) {
-          std::vector<unsigned char> package;
-          if (!bundle.ExportSessionPackage(package)) {
-            runtime_error = bundle.Error();
-          } else {
-            previous_player_manifest = bundle.ManifestPath();
-            previous_opponent_manifest = opponent_bundle.ManifestPath();
-            std::string error;
-            if (!lan.StartHost(uint16_t(requested_port), std::move(package),
-                               lan_passphrase, error)) runtime_error = error;
-            else {
-              lan_bundle_swapped = false;
-              lan_model_installed = false;
-              lan_match_started = false;
-              runtime_error.clear();
-            }
-            wipe_package(package);
+        if (online_mode) {
+          ImGui::SetNextItemWidth(-110.0f);
+          ImGui::InputText("Cloudflare Worker URL", signaling_worker_url,
+                           sizeof(signaling_worker_url));
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Reload")) {
+            const std::string saved = load_signaling_worker_url();
+            std::snprintf(signaling_worker_url, sizeof(signaling_worker_url), "%s",
+                          saved.c_str());
           }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Join match", ImVec2(150.0f, 38.0f))) {
-          std::vector<unsigned char> package;
-          if (!bundle.ExportSessionPackage(package)) {
-            runtime_error = bundle.Error();
-          } else {
-            wipe_package(local_client_package);
-            local_client_package = package;
-            previous_player_manifest = bundle.ManifestPath();
-            previous_opponent_manifest = opponent_bundle.ManifestPath();
-            std::string error;
-            if (!lan.StartClient(lan_address, uint16_t(requested_port),
-                                 std::move(package), lan_passphrase, error)) {
-              runtime_error = error;
-              wipe_package(local_client_package);
+          if (ImGui::Button("Set up online service", ImVec2(205.0f, 34.0f))) {
+            std::string setup_error;
+            if (!launch_signaling_service_setup(setup_error)) runtime_error = setup_error;
+            else runtime_error.clear();
+          }
+          ImGui::SameLine();
+          ImGui::TextDisabled("Owner deploys once; players need no account.");
+          ImGui::TextWrapped("The Worker exchanges setup messages only. Fight data and bot packages go directly between the players.");
+          ImGui::SetNextItemWidth(-1.0f);
+          ImGui::InputText("Paste online invite code", wan_join_code,
+                           sizeof(wan_join_code));
+          if (lan.GetRole() == LanSession::Role::Host) {
+            const std::string code = lan.InviteCode();
+            std::snprintf(wan_host_code, sizeof(wan_host_code), "%s", code.c_str());
+            if (!code.empty()) {
+              ImGui::SetNextItemWidth(-95.0f);
+              ImGui::InputText("Your invite code", wan_host_code,
+                               sizeof(wan_host_code), ImGuiInputTextFlags_ReadOnly);
+              ImGui::SameLine();
+              if (ImGui::Button("Copy code")) SDL_SetClipboardText(wan_host_code);
+            }
+          }
+          const bool have_worker_url = std::string(signaling_worker_url).rfind("https://", 0) == 0;
+          ImGui::BeginDisabled(!can_start || !local_ready || !have_worker_url);
+          if (ImGui::Button("Create online match", ImVec2(190.0f, 38.0f))) {
+            std::vector<unsigned char> package;
+            if (!bundle.ExportSessionPackage(package)) {
+              runtime_error = bundle.Error();
             } else {
-              lan_bundle_swapped = false;
-              lan_model_installed = false;
-              lan_match_started = false;
-              runtime_error.clear();
+              previous_player_manifest = bundle.ManifestPath();
+              previous_opponent_manifest = opponent_bundle.ManifestPath();
+              std::string error;
+              if (!lan.StartWanHost(signaling_worker_url, std::move(package),
+                                    lan_passphrase, error)) runtime_error = error;
+              else {
+                lan_bundle_swapped = false;
+                lan_model_installed = false;
+                lan_match_started = false;
+                runtime_error.clear();
+              }
+              wipe_package(package);
             }
-            wipe_package(package);
           }
+          ImGui::EndDisabled();
+          ImGui::SameLine();
+          const bool invite_has_worker_url = std::string(wan_join_code).find('|') != std::string::npos;
+          ImGui::BeginDisabled(!can_start || !local_ready ||
+                               (!have_worker_url && !invite_has_worker_url) ||
+                               std::string(wan_join_code).empty());
+          if (ImGui::Button("Join online match", ImVec2(185.0f, 38.0f))) {
+            std::vector<unsigned char> package;
+            if (!bundle.ExportSessionPackage(package)) {
+              runtime_error = bundle.Error();
+            } else {
+              wipe_package(local_client_package);
+              local_client_package = package;
+              previous_player_manifest = bundle.ManifestPath();
+              previous_opponent_manifest = opponent_bundle.ManifestPath();
+              std::string error;
+              if (!lan.StartWanClient(signaling_worker_url, wan_join_code,
+                                      std::move(package), error)) {
+                runtime_error = error;
+                wipe_package(local_client_package);
+              } else {
+                lan_bundle_swapped = false;
+                lan_model_installed = false;
+                lan_match_started = false;
+                runtime_error.clear();
+              }
+              wipe_package(package);
+            }
+          }
+          ImGui::EndDisabled();
+          ImGui::TextWrapped("Direct-only networking uses free STUN and no TURN relay. Some mobile, school, work, or restrictive home networks may not connect.");
+        } else {
+          ImGui::SetNextItemWidth(300.0f);
+          ImGui::InputText("Host IPv4 / name", lan_address, sizeof(lan_address));
+          ImGui::SetNextItemWidth(140.0f);
+          ImGui::InputText("TCP port", lan_port_text, sizeof(lan_port_text));
+          ImGui::SetNextItemWidth(350.0f);
+          ImGui::InputText("Session key (share privately)", lan_passphrase,
+                           sizeof(lan_passphrase));
+          if (lan.GetRole() == LanSession::Role::Host) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy key")) SDL_SetClipboardText(lan_passphrase);
+          }
+          ImGui::BeginDisabled(!can_start || !local_ready || !valid_port);
+          if (ImGui::Button("Host match", ImVec2(150.0f, 38.0f))) {
+            std::vector<unsigned char> package;
+            if (!bundle.ExportSessionPackage(package)) {
+              runtime_error = bundle.Error();
+            } else {
+              previous_player_manifest = bundle.ManifestPath();
+              previous_opponent_manifest = opponent_bundle.ManifestPath();
+              std::string error;
+              if (!lan.StartHost(uint16_t(requested_port), std::move(package),
+                                 lan_passphrase, error)) runtime_error = error;
+              else {
+                lan_bundle_swapped = false;
+                lan_model_installed = false;
+                lan_match_started = false;
+                runtime_error.clear();
+              }
+              wipe_package(package);
+            }
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Join match", ImVec2(150.0f, 38.0f))) {
+            std::vector<unsigned char> package;
+            if (!bundle.ExportSessionPackage(package)) {
+              runtime_error = bundle.Error();
+            } else {
+              wipe_package(local_client_package);
+              local_client_package = package;
+              previous_player_manifest = bundle.ManifestPath();
+              previous_opponent_manifest = opponent_bundle.ManifestPath();
+              std::string error;
+              if (!lan.StartClient(lan_address, uint16_t(requested_port),
+                                   std::move(package), lan_passphrase, error)) {
+                runtime_error = error;
+                wipe_package(local_client_package);
+              } else {
+                lan_bundle_swapped = false;
+                lan_model_installed = false;
+                lan_match_started = false;
+                runtime_error.clear();
+              }
+              wipe_package(package);
+            }
+          }
+          ImGui::EndDisabled();
         }
-        ImGui::EndDisabled();
 
         ImGui::Spacing();
         switch (session_state) {
           case LanSession::State::Starting:
-            ImGui::TextColored(ui_amber, "Starting LAN transport..."); break;
+            ImGui::TextColored(ui_amber, online_mode
+              ? "Negotiating a direct internet connection..."
+              : "Starting LAN transport..."); break;
           case LanSession::State::Waiting:
-            ImGui::TextColored(ui_green, "Hosting on port %u; waiting for one player.",
-                               unsigned(lan.BoundPort()));
-            ImGui::TextWrapped("Share your PC's local IPv4 address, this port, and the session key. On Windows, allow CombatSim through the private-network firewall prompt.");
+            if (lan.IsWanTransport()) {
+              ImGui::TextColored(ui_green, "Online room created. Share the invite code above.");
+              if (lan.InviteCode().empty())
+                ImGui::TextWrapped("Creating a private room with the signaling Worker...");
+            } else {
+              ImGui::TextColored(ui_green, "Hosting on port %u; waiting for one player.",
+                                 unsigned(lan.BoundPort()));
+              ImGui::TextWrapped("Share your PC's local IPv4 address, this port, and the session key. On Windows, allow CombatSim through the private-network firewall prompt.");
+            }
             break;
           case LanSession::State::PackageReady:
             ImGui::TextColored(ui_amber, "Bot received. Validating CAD and building the shared MuJoCo model..."); break;
@@ -7454,27 +7766,21 @@ int main(int argc, char** argv) {
               : "Connected. Host runs physics; you drive your bot with WASD and Space.");
             break;
           case LanSession::State::Failed:
-            ImGui::TextColored(ui_red, "LAN session failed: %s", lan.Error().c_str()); break;
+            ImGui::TextColored(ui_red, "%s session failed: %s",
+              lan.IsWanTransport() ? "Online" : "LAN", lan.Error().c_str()); break;
           default:
-            ImGui::TextDisabled("No LAN session is active."); break;
+            ImGui::TextDisabled("No multiplayer session is active."); break;
         }
         if (lan_bundle_swapped || (session_state != LanSession::State::Idle &&
             session_state != LanSession::State::Stopped)) {
-          if (ImGui::Button("End / reset LAN session", ImVec2(210.0f, 34.0f)))
+          if (ImGui::Button("End / reset session", ImVec2(210.0f, 34.0f)))
             end_lan_session();
         }
         ImGui::Separator();
-        if (ImGui::Button("Set up online service", ImVec2(210.0f, 34.0f))) {
-          std::string setup_error;
-          if (!launch_signaling_service_setup(setup_error)) runtime_error = setup_error;
-          else runtime_error.clear();
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("One-time owner setup; opens browser sign-in and deploy.");
-        ImGui::TextWrapped("Online matches are not available yet: this build's match transport is still LAN TCP. The setup service only coordinates peers; the direct internet data-channel transport still needs to be added.");
-        ImGui::Separator();
         ImGui::TextWrapped("CAD packages are encrypted in transit and received meshes are loaded in RAM without extracting files. This prevents ordinary bundle-file browsing; a determined peer can still inspect geometry from process memory or the rendered model, so it is not copy-proof or anti-cheat.");
-        ImGui::TextDisabled("For the first LAN version, both PCs must be on a reachable network. It does not relay through the internet or configure router port forwarding.");
+        ImGui::TextDisabled(online_mode
+          ? "No router port-forwarding is needed when direct ICE succeeds. TURN relay is not configured."
+          : "For LAN matches, both PCs must be on a reachable local network.");
         if (!runtime_error.empty())
           ImGui::TextColored(ui_red, "%s", runtime_error.c_str());
         ImGui::SetCursorPosX(std::max(16.0f, ImGui::GetWindowWidth() - 112.0f));
@@ -7549,7 +7855,7 @@ int main(int argc, char** argv) {
     if (arena_model_reload_requested) {
       arena_model_reload_requested = false;
       if (lan_bundle_swapped || lan_connected) {
-        runtime_error = "End the LAN match before changing the arena.";
+        runtime_error = "End the multiplayer match before changing the arena.";
       } else if (schedule_active_scene_rebuild()) {
         arena_status = arena_bundle.HasBundle()
           ? "Building the imported CAD arena..."
@@ -7561,7 +7867,7 @@ int main(int argc, char** argv) {
     }
     if (apply_requested) {
       if (lan_bundle_swapped)
-        runtime_error = "End the LAN match before changing the shared bot model.";
+        runtime_error = "End the multiplayer match before changing the shared bot model.";
       else if (prepared_model_pending)
         runtime_error = "A model build is already in progress.";
       else {

@@ -1,6 +1,6 @@
 ---
 title: KineticArena Combat Robot Simulator Troubleshooting
-description: 'Fix common KineticArena issues with launching, Fusion 360 imports, robot mass, collision meshes, axes, and LAN multiplayer.'
+description: 'Fix common KineticArena issues with launching, Fusion 360 imports, robot mass, collision meshes, axes, and multiplayer.'
 ---
 
 # Troubleshoot KineticArena
@@ -53,6 +53,14 @@ estimates depend on the source Fusion data and the configured axis.
 Run two app instances, host in the first, and enter `127.0.0.1`, the same port,
 and the same session key in the second. For two computers, use the host's LAN
 IPv4 address and allow KineticArena through the private-network firewall.
+
+## A direct online match will not connect
+
+The free online mode attempts a direct WebRTC route and does not include a TURN
+relay. If it times out, check that both networks allow UDP and try a different
+pair of networks, such as home Wi-Fi and a phone hotspot. VPNs, strict NAT, and
+carrier-grade NAT can block a direct route. LAN matches remain available when
+both PCs share a reachable local network.
 
 ## Match result or damage features are missing
 

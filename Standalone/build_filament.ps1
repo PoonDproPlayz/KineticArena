@@ -69,12 +69,30 @@ endif()
     Copy-Item -LiteralPath (Join-Path $standaloneDir 'filament\pbr.mat') `
         -Destination $pbrSource -Force
 
+    $vcpkgRoot = Join-Path $depsDir 'vcpkg'
+    $vcpkgToolchain = Join-Path $vcpkgRoot 'scripts\buildsystems\vcpkg.cmake'
+    if (-not (Test-Path -LiteralPath (Join-Path $vcpkgRoot 'vcpkg.exe')) -or
+        -not (Test-Path -LiteralPath $vcpkgToolchain)) {
+        throw 'Run Standalone\setup.ps1 once first; it installs vcpkg for the WebRTC data channel.'
+    }
+
+    $vcpkgInstalledDir = Join-Path $buildDir 'vcpkg_installed'
+    & (Join-Path $vcpkgRoot 'vcpkg.exe') install --triplet x64-windows-static-md `
+        "--x-manifest-root=$standaloneDir" `
+        "--x-install-root=$vcpkgInstalledDir"
+    if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the Filament build dependencies.' }
+
     Write-Host 'Configuring the Filament build (first build compiles Filament and may take several minutes)...'
     $configureArgs = @(
         '-S', $sourceDir, '-B', $buildDir, '-G', 'Visual Studio 17 2022', '-A', 'x64',
         "-DFETCHCONTENT_BASE_DIR=$fetchDir",
         '-DFETCHCONTENT_FULLY_DISCONNECTED=OFF',
         '-DCMAKE_PROJECT_mujoco_INCLUDE=',
+        "-DCMAKE_TOOLCHAIN_FILE=$vcpkgToolchain",
+        '-DVCPKG_TARGET_TRIPLET=x64-windows-static-md',
+        "-DVCPKG_MANIFEST_DIR=$standaloneDir",
+        "-DVCPKG_INSTALLED_DIR=$vcpkgInstalledDir",
+        "-DCMAKE_PREFIX_PATH=$(Join-Path $vcpkgInstalledDir 'x64-windows-static-md')",
         "-DCOMBATSIM_SOURCE_ROOT=$projectDir",
         '-DCOMBATSIM_USE_FILAMENT=ON',
         '-DMUJOCO_USE_FILAMENT=ON',

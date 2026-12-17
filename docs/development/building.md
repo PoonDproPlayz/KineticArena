@@ -18,8 +18,10 @@ powershell -ExecutionPolicy Bypass -File .\Standalone\setup.ps1 -NoRun
 ```
 
 The script installs missing Git, CMake, and Visual Studio 2022 C++ Build Tools
-with WinGet, downloads MuJoCo 3.3.7, configures CMake, and builds the classic
-renderer. `-NoRun` skips the initial launch. After setup, double-click
+with WinGet, downloads MuJoCo 3.3.7, bootstraps vcpkg, builds libdatachannel and
+its WebRTC dependencies, then builds the classic renderer. The first networking
+build may take several minutes while these native dependencies compile.
+`-NoRun` skips the initial launch. After setup, double-click
 `Run CombatSim.bat` in the repository root to build changed source and launch
 the simulator. The same command from PowerShell is:
 
@@ -33,20 +35,31 @@ want the latest main branch.
 ## Manual CMake build
 
 Install Visual Studio 2022 with the C++ desktop workload, CMake, and Git.
+Bootstrap vcpkg before the first configure:
+
+```powershell
+git clone --depth 1 https://github.com/microsoft/vcpkg.git .\Standalone\.deps\vcpkg
+& .\Standalone\.deps\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+```
+
 Download and unpack the official MuJoCo 3.3.7 Windows x64 release. Set
 `MUJOCO_ROOT` to the folder containing `include/mujoco/mujoco.h`,
 `lib/mujoco.lib`, and `bin/mujoco.dll`:
 
 ```powershell
 cmake -S Standalone -B Standalone/build `
-  -DMUJOCO_ROOT=C:/path/to/mujoco-3.3.7-windows-x86_64
+  -DMUJOCO_ROOT=C:/path/to/mujoco-3.3.7-windows-x86_64 `
+  -DCMAKE_TOOLCHAIN_FILE=Standalone/.deps/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `
+  -DVCPKG_INSTALLED_DIR=Standalone/build/vcpkg_installed
 cmake --build Standalone/build --config Release
 & .\Standalone\build\Release\CombatSimStandalone.exe `
   .\Standalone\models\CombatRobot500g.xml
 ```
 
-CMake fetches SDL3, Dear ImGui, and nlohmann/json during configuration. An
-internet connection is required the first time these dependencies are fetched.
+CMake fetches SDL3, Dear ImGui, and nlohmann/json during configuration, and
+vcpkg builds libdatachannel plus its dependencies. An internet connection is
+required for the first setup.
 
 ## Filament build
 

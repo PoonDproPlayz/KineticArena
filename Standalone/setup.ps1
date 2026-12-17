@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $standaloneDir = $PSScriptRoot
 $depsDir = Join-Path $standaloneDir '.deps'
 $buildDir = Join-Path $standaloneDir 'build'
+$vcpkgRoot = Join-Path $depsDir 'vcpkg'
 $mujocoZip = Join-Path $depsDir 'mujoco-3.3.7-windows-x86_64.zip'
 $mujocoUrl = 'https://github.com/google-deepmind/mujoco/releases/download/3.3.7/mujoco-3.3.7-windows-x86_64.zip'
 
@@ -52,6 +53,27 @@ try {
     }
 
     New-Item -ItemType Directory -Path $depsDir -Force | Out-Null
+
+    $vcpkgExe = Join-Path $vcpkgRoot 'vcpkg.exe'
+    if (-not (Test-Path -LiteralPath $vcpkgExe -PathType Leaf)) {
+        if (Test-Path -LiteralPath $vcpkgRoot) {
+            throw "The vcpkg folder exists but is incomplete: $vcpkgRoot. Remove that folder and rerun setup."
+        }
+        Write-Host 'Downloading Microsoft vcpkg and building the WebRTC networking dependency...'
+        & git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkgRoot
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download vcpkg.' }
+        & (Join-Path $vcpkgRoot 'bootstrap-vcpkg.bat') -disableMetrics
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $vcpkgExe -PathType Leaf)) {
+            throw 'Could not bootstrap vcpkg.'
+        }
+    }
+    $vcpkgInstalledDir = Join-Path $buildDir 'vcpkg_installed'
+    Write-Host 'Installing the simulator manifest dependencies...'
+    & $vcpkgExe install --triplet x64-windows-static-md `
+        "--x-manifest-root=$standaloneDir" `
+        "--x-install-root=$vcpkgInstalledDir"
+    if ($LASTEXITCODE -ne 0) { throw "vcpkg could not install the simulator dependencies (exit code $LASTEXITCODE)." }
+
     $mujocoRoot = $depsDir
     $header = Join-Path $mujocoRoot 'include\mujoco\mujoco.h'
     $library = Join-Path $mujocoRoot 'lib\mujoco.lib'
@@ -77,7 +99,13 @@ try {
     }
 
     Write-Host 'Configuring CombatSim...'
-    & cmake -S $standaloneDir -B $buildDir -G 'Visual Studio 17 2022' -A x64 "-DMUJOCO_ROOT=$mujocoRoot"
+    $toolchain = Join-Path $vcpkgRoot 'scripts\buildsystems\vcpkg.cmake'
+    & cmake -S $standaloneDir -B $buildDir -G 'Visual Studio 17 2022' -A x64 `
+        "-DMUJOCO_ROOT=$mujocoRoot" `
+        "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
+        '-DVCPKG_TARGET_TRIPLET=x64-windows-static-md' `
+        "-DVCPKG_INSTALLED_DIR=$vcpkgInstalledDir" `
+        "-DCMAKE_PREFIX_PATH=$(Join-Path $vcpkgInstalledDir 'x64-windows-static-md')"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed (exit code $LASTEXITCODE)." }
     Write-Host 'Building CombatSim...'
     & cmake --build $buildDir --config Release

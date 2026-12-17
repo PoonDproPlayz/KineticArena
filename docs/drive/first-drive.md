@@ -42,5 +42,5 @@ to move along that axis. Press **R** to switch to rotation rings, then drag a
 ring to rotate around its axis. Press **R** again to return to move arrows.
 Right-drag the arena to pan the view; left-drag empty arena to orbit.
 
-Manual placement is disabled for the joining player during a LAN match because
+Manual placement is disabled for the joining player during a multiplayer match because
 the host owns the shared simulation state.

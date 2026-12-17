@@ -8,7 +8,7 @@ description: 'Free Windows combat robot simulator with MuJoCo physics. Import Fu
 KineticArena is a desktop combat robotics simulator for designing and practicing
 with small combat robots. It combines MuJoCo physics, a robot workshop for
 Fusion 360 assemblies, keyboard and USB gamepad control, drive and weapon
-telemetry, fight replays, and direct LAN matches. If you are looking for a
+telemetry, fight replays, and LAN or direct internet matches. If you are looking for a
 combat robot simulator, robot combat simulator, or BattleBot-style practice
 simulator, KineticArena lets you bring in a custom CAD design and test it in a
 3D arena. It is designed for hobby builders exploring antweight, beetleweight,
@@ -37,7 +37,7 @@ materials, motor data, and setup.
 | Set motor ratings and gear ratios | [Drive and weapon motors](configuration/motors.md) |
 | Estimate the mass of a printed part | [Printed part mass](configuration/printed-parts.md) |
 | Practice against the built-in opponent | [Opponent AI](drive/opponent-ai.md) |
-| Play over a local network | [LAN multiplayer](drive/multiplayer.md) |
+| Practice with another player | [Multiplayer](drive/multiplayer.md) |
 | Adjust the arena and lighting | [Arena and graphics](settings/arena-graphics.md) |
 
 ## What the current build includes
@@ -47,7 +47,7 @@ materials, motor data, and setup.
 - Fusion bundle import, per-body setup, wheel and weapon motor models, and
   gravity-driven fork modules.
 - A classic renderer and an optional experimental Filament PBR renderer.
-- LAN matches where the host runs the shared physics simulation.
+- LAN and direct WebRTC internet matches where the host runs the shared physics simulation.
 
 Download the [latest KineticArena Windows release](https://github.com/PoonDproPlayz/KineticArena/releases/latest)
 to run the simulator without setting up a C++ build environment. The ZIP has one

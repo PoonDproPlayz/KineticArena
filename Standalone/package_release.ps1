@@ -20,6 +20,7 @@ $modelSource = Join-Path $PSScriptRoot 'models\CombatRobot500g.xml'
 $mujocoLicense = Join-Path $PSScriptRoot 'licenses\MuJoCo-3.3.7-LICENSE.txt'
 $mujocoNotices = Join-Path $MujocoRoot 'THIRD_PARTY_NOTICES.txt'
 $depsSource = Join-Path $BuildDirectory '_deps'
+$rtcLicenseRoot = Join-Path $BuildDirectory 'vcpkg_installed\x64-windows-static-md\share'
 $signalingSource = Join-Path (Split-Path $PSScriptRoot -Parent) 'services\cloudflare-signaling'
 
 foreach ($requiredFile in @($exeSource, $sdlSource, $mujocoDllSource, $modelSource,
@@ -37,6 +38,9 @@ foreach ($relativePath in @('deploy.ps1', 'package.json', 'wrangler.jsonc', 'src
     if (-not (Test-Path -LiteralPath $serviceFile -PathType Leaf)) {
         throw "Online setup file is missing: $serviceFile"
     }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $rtcLicenseRoot 'libdatachannel\copyright') -PathType Leaf)) {
+    throw 'The libdatachannel vcpkg install or its license file is missing. Rebuild with the updated setup script.'
 }
 
 $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
@@ -97,6 +101,16 @@ try {
     Copy-Item -LiteralPath (Join-Path $depsSource 'imgui-src\LICENSE.txt') -Destination (Join-Path $licenseDirectory 'Dear-ImGui-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $depsSource 'json-src\LICENSE.MIT') -Destination (Join-Path $licenseDirectory 'nlohmann-json-LICENSE.txt')
 
+    $rtcLicenseDirectory = Join-Path $licenseDirectory 'WebRTC-dependencies'
+    New-Item -ItemType Directory -Path $rtcLicenseDirectory -Force | Out-Null
+    $rtcLicenseFiles = @(Get-ChildItem -LiteralPath $rtcLicenseRoot `
+        -Filter 'copyright' -File -Recurse)
+    foreach ($licenseFile in $rtcLicenseFiles) {
+        $licenseName = $licenseFile.Directory.Name + '-copyright.txt'
+        Copy-Item -LiteralPath $licenseFile.FullName `
+            -Destination (Join-Path $rtcLicenseDirectory $licenseName)
+    }
+
     @"
 CombatSim $Version for Windows x64
 
@@ -109,11 +123,11 @@ The ZIP includes the stock practice scene and the runtime libraries needed to
 launch it. No source checkout, setup script, batch file, compiler, or CMake is
 needed to run this release.
 
-LAN Multiplayer has a Set up online service button for the one-time owner setup.
-It opens a browser so the owner can create/sign in to a free Cloudflare account
-and authorize deployment. Players do not need Cloudflare accounts. This build
-still uses LAN TCP for matches; internet gameplay needs the WebRTC transport,
-which is not included yet.
+Multiplayer supports LAN TCP and direct WebRTC internet matches. The project
+owner deploys the free Cloudflare signaling Worker once from the multiplayer
+window. It only exchanges connection setup messages; fight data travels directly
+between players. This direct-only setup has no TURN relay, so some network pairs
+may fail to connect.
 
 For source builds and development instructions, visit:
 https://github.com/PoonDproPlayz/KineticArena

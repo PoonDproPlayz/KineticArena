@@ -32,6 +32,10 @@ void load_app_settings(AppSettings& settings) {
     if (!input) return;
     const json saved = json::parse(input);
     settings.renderer = std::clamp(saved.value("renderer", settings.renderer), 0, 1);
+    settings.physics_quality = std::clamp(
+      saved.value("physicsQuality", settings.physics_quality), 0, 2);
+    settings.mesh_quality = std::clamp(
+      saved.value("meshQuality", settings.mesh_quality), 0, 2);
     settings.spawn_layout = std::clamp(saved.value("spawnLayout", settings.spawn_layout), 0, 1);
     settings.arena_size_m = std::clamp(saved.value("arenaSizeM", settings.arena_size_m),
                                        min_arena_size_m, max_arena_size_m);
@@ -87,6 +91,14 @@ void load_app_settings(AppSettings& settings) {
       input.close();
       save_app_settings(settings);
     }
+
+    // Keep the first launch after the mesh-quality update at the requested
+    // 2500 Hz default. Future user changes remain saved normally.
+    if (saved.value("physicsQualityVersion", 0) < 1) {
+      settings.physics_quality = 2;
+      input.close();
+      save_app_settings(settings);
+    }
   } catch (const std::exception&) {
     // A malformed preference file should never block the simulator from opening.
   }
@@ -104,7 +116,10 @@ bool save_app_settings(const AppSettings& settings) {
         {"sizeM", std::clamp(preset.size_m, min_arena_size_m, max_arena_size_m)}});
     }
 
-    const json saved{{"lightingVersion", 1}, {"renderer", settings.renderer},
+    const json saved{{"lightingVersion", 1}, {"physicsQualityVersion", 1},
+      {"renderer", settings.renderer},
+      {"physicsQuality", std::clamp(settings.physics_quality, 0, 2)},
+      {"meshQuality", std::clamp(settings.mesh_quality, 0, 2)},
       {"spawnLayout", settings.spawn_layout},
       {"arenaSizeM", settings.arena_size_m},
       {"arenaWidthM", settings.arena_width_m},

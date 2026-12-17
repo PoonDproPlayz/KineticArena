@@ -22,6 +22,8 @@ struct ArenaSizePreset {
 // Keeping this data separate makes the UI and persistence code easier to read.
 struct AppSettings {
   int renderer = default_renderer_id;  // 0 = classic, 1 = Filament PBR.
+  int physics_quality = 2;              // 0 = performance, 1 = balanced, 2 = high accuracy.
+  int mesh_quality = 2;                 // 0 = aggressive render LOD, 1 = medium LOD, 2 = original CAD.
   int spawn_layout = 0;                // 0 = center line, 1 = opposite diagonal.
   float arena_size_m = 2.0f;           // Full side length of the square arena.
   float arena_width_m = 2.0f;

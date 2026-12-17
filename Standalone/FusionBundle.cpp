@@ -1,4 +1,5 @@
 #include "FusionBundle.h"
+#include "MeshSimplifier.h"
 
 #include "imgui.h"
 #include <nlohmann/json.hpp>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -852,6 +854,147 @@ std::unique_ptr<std::istream> OpenMesh(const CadPart& part) {
   return file;
 }
 
+struct WeaponDragMeshInput {
+  std::filesystem::path file;
+  std::vector<unsigned char> bytes;
+  Vec3 position{};
+  Quat rotation{1, 0, 0, 0};
+  double scale = 0.001;
+  std::string label;
+};
+
+double EstimateWeaponDragCoefficient(const std::vector<WeaponDragMeshInput>& meshes,
+                                     Vec3 axis, Vec3 pivot, std::string& error) {
+  constexpr double air_density_kg_per_m3 = 1.225;
+  // Panel model for exposed CAD surfaces: normal pressure drag plus a
+  // representative turbulent skin-friction term. Nearby geometry can shield
+  // surfaces, so this remains an estimate rather than a CFD solution.
+  constexpr double pressure_drag_coefficient = 1.2;
+  constexpr double skin_friction_coefficient = 0.005;
+  const double axis_length = Length(axis);
+  if (!std::isfinite(axis_length) || axis_length < 1e-9) {
+    error = "The weapon axis is invalid. Set its pivot and axis before calculating drag.";
+    return 0.0;
+  }
+  axis = Mul(axis, 1.0 / axis_length);
+  if (meshes.empty()) {
+    error = "No enabled STL bodies are assigned to this weapon assembly.";
+    return 0.0;
+  }
+
+  double coefficient = 0.0;
+  uint64_t triangle_count = 0;
+  for (const auto& mesh : meshes) {
+    if (!std::isfinite(mesh.scale) || mesh.scale <= 0.0) {
+      error = "Invalid STL unit scale for " + mesh.label + ".";
+      return 0.0;
+    }
+    std::ifstream file;
+    const unsigned char* memory = nullptr;
+    std::streamoff byte_count = 0;
+    uint32_t count = 0;
+    if (!mesh.bytes.empty()) {
+      memory = mesh.bytes.data();
+      byte_count = std::streamoff(mesh.bytes.size());
+      if (byte_count >= 84) std::memcpy(&count, memory + 80, sizeof(count));
+    } else {
+      file.open(mesh.file, std::ios::binary);
+      if (!file) {
+        error = "Cannot read weapon STL: " + mesh.label;
+        return 0.0;
+      }
+      file.seekg(0, std::ios::end);
+      byte_count = file.tellg();
+      file.seekg(80);
+      file.read(reinterpret_cast<char*>(&count), sizeof(count));
+      file.seekg(84);
+    }
+    if (byte_count < 84 || count == 0 ||
+        byte_count != std::streamoff(84) + std::streamoff(count) * 50) {
+      error = "Expected a nonempty binary STL for " + mesh.label + ".";
+      return 0.0;
+    }
+
+    for (uint32_t index = 0; index < count; ++index) {
+      char triangle[50];
+      const char* source = nullptr;
+      if (memory) {
+        source = reinterpret_cast<const char*>(memory + 84 + size_t(index) * 50);
+      } else {
+        file.read(triangle, sizeof(triangle));
+        if (!file) {
+          error = "Truncated weapon STL: " + mesh.label;
+          return 0.0;
+        }
+        source = triangle;
+      }
+      Vec3 vertices[3];
+      bool valid = true;
+      for (int corner = 0; corner < 3; ++corner) {
+        float xyz[3];
+        std::memcpy(xyz, source + 12 + corner * 12, sizeof(xyz));
+        for (int component = 0; component < 3; ++component)
+          if (!std::isfinite(xyz[component])) valid = false;
+        vertices[corner] = Add(mesh.position, Rotate(mesh.rotation,
+          {double(xyz[0]) * mesh.scale, double(xyz[1]) * mesh.scale,
+           double(xyz[2]) * mesh.scale}));
+      }
+      if (!valid) continue;
+      const Vec3 cross = Cross(Sub(vertices[1], vertices[0]),
+                               Sub(vertices[2], vertices[0]));
+      const double double_area = Length(cross);
+      if (!std::isfinite(double_area) || double_area < 1e-14) continue;
+      const Vec3 normal = Mul(cross, 1.0 / double_area);
+      const Vec3 centroid = Mul(Add(Add(vertices[0], vertices[1]), vertices[2]), 1.0/3.0);
+      Vec3 radial = Sub(centroid, pivot);
+      radial = Sub(radial, Mul(axis, Dot(radial, axis)));
+      const Vec3 surface_velocity_per_rad_per_sec = Cross(axis, radial);
+      const double normal_velocity_per_rad_per_sec =
+        Dot(normal, surface_velocity_per_rad_per_sec);
+      const Vec3 tangential_velocity_per_rad_per_sec = Sub(
+        surface_velocity_per_rad_per_sec,
+        Mul(normal, normal_velocity_per_rad_per_sec));
+      const double normal_speed_arm = std::abs(normal_velocity_per_rad_per_sec);
+      const double tangential_speed_arm = Length(tangential_velocity_per_rad_per_sec);
+      const double area = 0.5 * double_area;
+      coefficient += 0.5 * air_density_kg_per_m3 * area *
+        (pressure_drag_coefficient * normal_speed_arm * normal_speed_arm * normal_speed_arm +
+         skin_friction_coefficient * tangential_speed_arm * tangential_speed_arm *
+                                    tangential_speed_arm);
+      ++triangle_count;
+    }
+  }
+  if (triangle_count == 0 || !std::isfinite(coefficient) || coefficient <= 0.0) {
+    error = "The assigned weapon meshes contain no usable exposed surface area about this axis.";
+    return 0.0;
+  }
+  return coefficient;
+}
+
+uint64_t WeaponDragInputSignature(int assembly_index, const CadAssembly& assembly,
+                                  const std::vector<CadPart>& parts) {
+  size_t signature = std::hash<int>{}(assembly_index);
+  const auto mix = [&signature](size_t value) {
+    signature ^= value + size_t(0x9e3779b9) + (signature << 6) + (signature >> 2);
+  };
+  mix(std::hash<int>{}(int(assembly.kind)));
+  for (double value : assembly.pivot) mix(std::hash<double>{}(value));
+  for (double value : assembly.axis) mix(std::hash<double>{}(value));
+  for (size_t index = 0; index < parts.size(); ++index) {
+    const auto& part = parts[index];
+    if (part.assembly != assembly_index || !part.collision_enabled || part.collision_only)
+      continue;
+    mix(std::hash<size_t>{}(index));
+    mix(std::hash<double>{}(part.scale));
+    for (double value : part.position) mix(std::hash<double>{}(value));
+    for (double value : part.rotation) mix(std::hash<double>{}(value));
+    mix(std::hash<std::string>{}(part.file));
+    mix(std::hash<std::string>{}(AssetPath(part.absolute_file)));
+    mix(std::hash<size_t>{}(part.mesh_data.size()));
+  }
+  return uint64_t(signature);
+}
+
 Mat3 OuterProduct(Vec3 a, Vec3 b) {
   return {a[0]*b[0], a[0]*b[1], a[0]*b[2],
           a[1]*b[0], a[1]*b[1], a[1]*b[2],
@@ -1542,9 +1685,15 @@ double EstimateMotorSpinupSeconds(const MotorSpec& motor, double battery_voltage
   double seconds = 0.0;
   for (int step = 0; step < integration_steps; ++step) {
     const double midpoint_speed = (step + 0.5) * speed_step;
-    const double torque = MotorOutputTorque(motor, battery_voltage, free_speed, midpoint_speed);
-    if (!std::isfinite(torque) || torque <= 1e-12) return 0.0;
-    seconds += axis_inertia * speed_step / torque;
+    const double motor_torque = MotorOutputTorque(
+      motor, battery_voltage, free_speed, midpoint_speed);
+    const double bearing_drag = motor.bearing_drag_torque_nm *
+      std::tanh(midpoint_speed / 0.5);
+    const double air_drag = motor.aerodynamic_drag_nm_per_rad2 *
+      midpoint_speed * midpoint_speed;
+    const double net_torque = motor_torque - bearing_drag - air_drag;
+    if (!std::isfinite(net_torque) || net_torque <= 1e-12) return 0.0;
+    seconds += axis_inertia * speed_step / net_torque;
   }
   return std::isfinite(seconds) && seconds > 0.0 ? seconds : 0.0;
 }
@@ -1567,6 +1716,7 @@ bool FusionBundle::LoadContent(
     const std::string& manifest_json, const std::filesystem::path& root,
     const std::map<std::string, std::vector<unsigned char>>* meshes,
     const std::string& setup_json) {
+  ++drag_calculation_generation_;
   std::vector<CadPart> loaded;
   try {
     const bool from_memory = meshes != nullptr;
@@ -2405,6 +2555,106 @@ bool FusionBundle::Save() {
   } catch (const std::exception& e) { error_ = e.what(); return false; }
 }
 
+void FusionBundle::StartWeaponDragCalculation(int assembly_index) {
+  if (drag_calculation_running_) {
+    drag_calculation_status_ = "A weapon drag calculation is already running.";
+    drag_calculation_status_assembly_ = assembly_index;
+    return;
+  }
+  if (assembly_index <= 0 || assembly_index >= int(assemblies_.size()) ||
+      assemblies_[assembly_index].kind != AssemblyKind::Weapon) {
+    drag_calculation_status_ = "Select a weapon assembly before calculating drag.";
+    drag_calculation_status_assembly_ = assembly_index;
+    return;
+  }
+
+  std::vector<WeaponDragMeshInput> meshes;
+  for (const auto& part : parts_) {
+    if (part.assembly != assembly_index || !part.collision_enabled || part.collision_only)
+      continue;
+    WeaponDragMeshInput mesh;
+    mesh.file = part.absolute_file;
+    mesh.bytes = part.mesh_data;
+    mesh.position = part.position;
+    mesh.rotation = part.rotation;
+    mesh.scale = part.scale;
+    mesh.label = part.name.empty() ? part.file : part.name;
+    meshes.push_back(std::move(mesh));
+  }
+  const auto& assembly = assemblies_[assembly_index];
+  const Vec3 axis = assembly.axis;
+  const Vec3 pivot = assembly.pivot;
+  const uint64_t generation = drag_calculation_generation_;
+  const uint64_t signature = WeaponDragInputSignature(
+    assembly_index, assembly, parts_);
+  drag_calculation_status_assembly_ = assembly_index;
+  drag_calculation_status_ = "Calculating a rough air-drag estimate from the assigned weapon STL bodies...";
+  try {
+    drag_calculation_future_ = std::async(std::launch::async,
+      [meshes = std::move(meshes), axis, pivot, assembly_index,
+       generation, signature]() mutable {
+        WeaponDragCalculationResult result;
+        result.assembly_index = assembly_index;
+        result.generation = generation;
+        result.input_signature = signature;
+        try {
+          result.coefficient = EstimateWeaponDragCoefficient(
+            meshes, axis, pivot, result.error);
+        } catch (const std::exception& e) {
+          result.error = e.what();
+        } catch (...) {
+          result.error = "Unexpected error while reading weapon STL geometry.";
+        }
+        return result;
+      });
+    drag_calculation_running_ = true;
+  } catch (const std::exception& e) {
+    drag_calculation_status_ = std::string("Could not start the drag calculation: ") + e.what();
+  }
+}
+
+void FusionBundle::PollWeaponDragCalculation() {
+  if (!drag_calculation_running_ || !drag_calculation_future_.valid() ||
+      drag_calculation_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    return;
+  drag_calculation_running_ = false;
+  WeaponDragCalculationResult result;
+  try {
+    result = drag_calculation_future_.get();
+  } catch (const std::exception& e) {
+    drag_calculation_status_ = std::string("Drag calculation failed: ") + e.what();
+    return;
+  }
+  if (result.generation != drag_calculation_generation_) {
+    drag_calculation_status_ = "Discarded the estimate because the bot configuration was reloaded.";
+    return;
+  }
+  if (result.assembly_index <= 0 || result.assembly_index >= int(assemblies_.size()) ||
+      assemblies_[result.assembly_index].kind != AssemblyKind::Weapon ||
+      result.input_signature != WeaponDragInputSignature(
+        result.assembly_index, assemblies_[result.assembly_index], parts_)) {
+    drag_calculation_status_ = "Discarded the estimate because the weapon axis or body assignment changed.";
+    return;
+  }
+  if (!result.error.empty()) {
+    drag_calculation_status_ = "Drag calculation failed: " + result.error;
+    return;
+  }
+  auto& motor = assemblies_[result.assembly_index].motor;
+  motor.aerodynamic_drag_nm_per_rad2 = std::clamp(result.coefficient, 0.0, 1.0);
+  if (Save()) {
+    std::ostringstream status;
+    status << std::setprecision(5) << "Estimated coefficient "
+           << motor.aerodynamic_drag_nm_per_rad2
+           << " N m/(rad/s)^2 and saved it to combatsim_setup.json.";
+    if (result.coefficient > 1.0)
+      status << " It was capped at the field's current maximum of 1.0.";
+    drag_calculation_status_ = status.str();
+  } else {
+    drag_calculation_status_ = "Estimate calculated, but saving failed: " + error_;
+  }
+}
+
 int FusionBundle::ForkCount() const {
   return int(std::count_if(assemblies_.begin(), assemblies_.end(), [](const CadAssembly& assembly) {
     return assembly.kind == AssemblyKind::GravityFork;
@@ -2651,6 +2901,86 @@ bool FusionBundle::GenerateImpl(std::filesystem::path* output, std::string* xml_
       if (bytes.empty()) throw std::runtime_error("Empty asset for in-memory model: " + label);
       assets->push_back({name, std::move(bytes)});
     };
+    auto emit_visual_lod_mesh = [&](const CadPart& part, size_t index,
+                                    bool is_opponent, bool low_detail) {
+      const std::string prefix = is_opponent ? "opponent_" : "cad_";
+      const std::string original_mesh_name = prefix + "mesh_" + std::to_string(index);
+      std::string extension = std::filesystem::path(part.render_file).extension().string();
+      std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (extension != ".stl") return original_mesh_name;
+
+      const auto& resident_bytes = part.render_mesh_data.empty() &&
+          part.render_file == part.file ? part.mesh_data : part.render_mesh_data;
+      std::vector<unsigned char> source_storage;
+      const std::vector<unsigned char>* source = &resident_bytes;
+      if (source->empty()) {
+        std::ifstream input(part.absolute_render_file, std::ios::binary);
+        if (!input) return original_mesh_name;
+        source_storage.assign(std::istreambuf_iterator<char>(input),
+                              std::istreambuf_iterator<char>());
+        source = &source_storage;
+      }
+      if (source->empty()) return original_mesh_name;
+
+      const char* detail = low_detail ? "low" : "medium";
+      const std::string mesh_name = prefix + "mesh_lod_" + detail + "_" +
+                                    std::to_string(index);
+      std::string mesh_file;
+      std::vector<unsigned char> simplified;
+      if (memory_output) {
+        const double target_fraction = low_detail ? 0.20 : 0.50;
+        if (!SimplifyBinaryStl(*source, target_fraction, simplified))
+          return original_mesh_name;
+        mesh_file = mesh_name + ".stl";
+        add_asset(mesh_file, simplified, {}, mesh_file);
+      } else {
+        uint64_t content_hash = 14695981039346656037ull;
+        for (const unsigned char byte : *source) {
+          content_hash ^= byte;
+          content_hash *= 1099511628211ull;
+        }
+        std::ostringstream cache_name;
+        cache_name << "v1_" << std::hex << std::setw(16) << std::setfill('0')
+                   << content_hash << '_' << detail << ".stl";
+        const auto cache_directory = manifest_.parent_path() / "Parts" /
+          "_CombatSimCache" / "visual_lod_v1";
+        const auto cache_file = cache_directory / cache_name.str();
+        bool cache_valid = false;
+        try {
+          if (std::filesystem::is_regular_file(cache_file)) {
+            const auto size = std::filesystem::file_size(cache_file);
+            if (size >= 84 && size <= std::numeric_limits<size_t>::max()) {
+              std::ifstream cached(cache_file, std::ios::binary);
+              cached.seekg(80);
+              uint32_t triangles = 0;
+              cached.read(reinterpret_cast<char*>(&triangles), sizeof(triangles));
+              cache_valid = cached.good() && triangles > 0 &&
+                size == uintmax_t(84) + uintmax_t(triangles) * 50;
+            }
+          }
+          if (!cache_valid && SimplifyBinaryStl(*source,
+                low_detail ? 0.20 : 0.50, simplified)) {
+            std::filesystem::create_directories(cache_directory);
+            std::ofstream output_file(cache_file, std::ios::binary | std::ios::trunc);
+            if (output_file) {
+              output_file.write(reinterpret_cast<const char*>(simplified.data()),
+                                std::streamsize(simplified.size()));
+              cache_valid = output_file.good();
+            }
+          }
+        } catch (const std::filesystem::filesystem_error&) {
+          cache_valid = false;
+        }
+        if (!cache_valid) return original_mesh_name;
+        mesh_file = AssetReference(cache_file, manifest_.parent_path());
+      }
+
+      xml << "<mesh name=\"" << mesh_name << "\" file=\"" << Escape(mesh_file)
+          << "\" scale=\"" << Text({part.scale, part.scale, part.scale})
+          << "\" smoothnormal=\"true\" inertia=\"shell\"/>\n";
+      return mesh_name;
+    };
     auto emit_texture_assets = [&](const CadPart& part, size_t index, bool is_opponent) {
       const std::string prefix = is_opponent ? "opponent_" : "cad_";
       for (const auto& texture : part.textures) {
@@ -2742,6 +3072,10 @@ bool FusionBundle::GenerateImpl(std::filesystem::path* output, std::string* xml_
         << " metallic=\"0\" roughness=\"0.78\""
 #endif
         << "/>\n";
+    std::vector<std::string> player_low_mesh(parts_.size());
+    std::vector<std::string> player_medium_mesh(parts_.size());
+    std::vector<std::string> opponent_low_mesh(has_opponent ? opponent->parts_.size() : 0);
+    std::vector<std::string> opponent_medium_mesh(has_opponent ? opponent->parts_.size() : 0);
     for (size_t i = 0; i < parts_.size(); ++i) if (PartIncludedInSimulation(int(i))) {
       const auto& part = parts_[i];
       emit_texture_assets(part, i, false);
@@ -2756,6 +3090,10 @@ bool FusionBundle::GenerateImpl(std::filesystem::path* output, std::string* xml_
       const auto& render_data = part.render_mesh_data.empty() && part.render_file == part.file
         ? part.mesh_data : part.render_mesh_data;
       add_asset(mesh_file, render_data, part.absolute_render_file, part.render_file);
+      if (part.collision_enabled && !part.collision_only) {
+        player_low_mesh[i] = emit_visual_lod_mesh(part, i, false, true);
+        player_medium_mesh[i] = emit_visual_lod_mesh(part, i, false, false);
+      }
       if (part.collision_enabled && needs_separate_collision_mesh(*this, i)) {
         const std::string collision_file = memory_output
           ? collision_mesh_asset_name(false, i)
@@ -2782,6 +3120,10 @@ bool FusionBundle::GenerateImpl(std::filesystem::path* output, std::string* xml_
         const auto& render_data = part.render_mesh_data.empty() && part.render_file == part.file
           ? part.mesh_data : part.render_mesh_data;
         add_asset(mesh_file, render_data, part.absolute_render_file, part.render_file);
+        if (part.collision_enabled && !part.collision_only) {
+          opponent_low_mesh[i] = emit_visual_lod_mesh(part, i, true, true);
+          opponent_medium_mesh[i] = emit_visual_lod_mesh(part, i, true, false);
+        }
         if (part.collision_enabled && needs_separate_collision_mesh(*opponent, i)) {
           const std::string collision_file = memory_output
             ? collision_mesh_asset_name(true, i)
@@ -2835,12 +3177,22 @@ bool FusionBundle::GenerateImpl(std::filesystem::path* output, std::string* xml_
           << "\" conaffinity=\"" << (p.collision_enabled ? 6 : 0) << "\"";
       xml << "/>\n";
       if (p.collision_enabled && !p.collision_only) {
-        xml << "<geom name=\"cad_visual_" << i << "\" type=\"mesh\" mesh=\"cad_mesh_"
-            << i << "\" pos=\"" << Text(Sub(p.position, origin)) << "\" quat=\""
-            << Text4(p.rotation) << "\" material=\"cad_surface_" << i
-            << "\" mass=\"0\" friction=\"" << Number(p.friction)
-            << " 0.02 0.001\" rgba=\"" << Text4(p.color)
-            << "\" contype=\"0\" conaffinity=\"0\"/>\n";
+        auto visual_geom = [&](const std::string& name, const std::string& mesh,
+                               int render_group) {
+          xml << "<geom name=\"" << name << "\" type=\"mesh\" mesh=\""
+              << mesh << "\" pos=\"" << Text(Sub(p.position, origin)) << "\" quat=\""
+              << Text4(p.rotation) << "\" material=\"cad_surface_" << i
+              << "\" mass=\"0\" friction=\"" << Number(p.friction)
+              << " 0.02 0.001\" rgba=\"" << Text4(p.color)
+              << "\" group=\"" << render_group
+              << "\" contype=\"0\" conaffinity=\"0\"/>\n";
+        };
+        const std::string original_mesh = "cad_mesh_" + std::to_string(i);
+        visual_geom("cad_visual_low_" + std::to_string(i),
+          player_low_mesh[i].empty() ? original_mesh : player_low_mesh[i], 1);
+        visual_geom("cad_visual_medium_" + std::to_string(i),
+          player_medium_mesh[i].empty() ? original_mesh : player_medium_mesh[i], 2);
+        visual_geom("cad_visual_" + std::to_string(i), original_mesh, 3);
       }
     };
     for (size_t i = 0; i < parts_.size(); ++i) if (parts_[i].assembly == 0) geom(i, {});
@@ -2915,14 +3267,23 @@ bool FusionBundle::GenerateImpl(std::filesystem::path* output, std::string* xml_
             << (part.collision_enabled ? 3 : 0) << "\"";
         xml << "/>\n";
         if (part.collision_enabled && !part.collision_only) {
-          xml << "<geom name=\"opponent_visual_" << i
-              << "\" type=\"mesh\" mesh=\"opponent_mesh_" << i
-              << "\" pos=\"" << Text(Sub(part.position, local_origin))
-              << "\" quat=\"" << Text4(part.rotation)
-              << "\" material=\"opponent_surface_" << i
-              << "\" mass=\"0\" friction=\"" << Number(part.friction)
-              << " 0.02 0.001\" rgba=\"" << Text4(part.color)
-              << "\" contype=\"0\" conaffinity=\"0\"/>\n";
+          auto visual_geom = [&](const std::string& name, const std::string& mesh,
+                                 int render_group) {
+            xml << "<geom name=\"" << name << "\" type=\"mesh\" mesh=\""
+                << mesh << "\" pos=\"" << Text(Sub(part.position, local_origin))
+                << "\" quat=\"" << Text4(part.rotation)
+                << "\" material=\"opponent_surface_" << i
+                << "\" mass=\"0\" friction=\"" << Number(part.friction)
+                << " 0.02 0.001\" rgba=\"" << Text4(part.color)
+                << "\" group=\"" << render_group
+                << "\" contype=\"0\" conaffinity=\"0\"/>\n";
+          };
+          const std::string original_mesh = "opponent_mesh_" + std::to_string(i);
+          visual_geom("opponent_visual_low_" + std::to_string(i),
+            opponent_low_mesh[i].empty() ? original_mesh : opponent_low_mesh[i], 1);
+          visual_geom("opponent_visual_medium_" + std::to_string(i),
+            opponent_medium_mesh[i].empty() ? original_mesh : opponent_medium_mesh[i], 2);
+          visual_geom("opponent_visual_" + std::to_string(i), original_mesh, 3);
         }
       };
       for (size_t i = 0; i < opponent->parts_.size(); ++i)
@@ -3922,6 +4283,7 @@ void FusionBundle::Draw(SDL_Window* window, bool& load_requested, bool& apply_re
       if (Load(path_buffer_)) load_requested = true;
     }
   }
+  PollWeaponDragCalculation();
   ImGui::InputText("manifest.json path", path_buffer_, sizeof(path_buffer_));
   if (ImGui::Button("Browse...")) {
     static const SDL_DialogFileFilter filters[] = {{"Fusion manifest", "json"}};
@@ -4155,7 +4517,17 @@ void FusionBundle::Draw(SDL_Window* window, bool& load_requested, bool& apply_re
         std::isfinite(weapon.motor.aerodynamic_drag_nm_per_rad2)
           ? weapon.motor.aerodynamic_drag_nm_per_rad2 : 0.0, 0.0, 1.0);
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Optional loss terms act on weapon shaft speed. Leave both at zero when the values are unknown; these do not model blade aerodynamics in detail.");
+        ImGui::SetTooltip("This coefficient applies quadratic aerodynamic drag torque to the weapon shaft. The CAD estimate integrates pressure drag and a rough turbulent skin-friction term across every assigned STL triangle.");
+      ImGui::BeginDisabled(drag_calculation_running_);
+      const bool calculate_drag = ImGui::Button("Estimate drag from weapon CAD");
+      ImGui::EndDisabled();
+      if (calculate_drag) StartWeaponDragCalculation(int(i));
+      if (drag_calculation_status_assembly_ == int(i) && !drag_calculation_status_.empty()) {
+        const ImVec4 status_color = drag_calculation_running_
+          ? ImVec4(0.35f, 0.90f, 0.82f, 1.0f)
+          : ImVec4(0.78f, 0.82f, 0.88f, 1.0f);
+        ImGui::TextColored(status_color, "%s", drag_calculation_status_.c_str());
+      }
       if (ImGui::TreeNode("Optional motor and gearbox settings")) {
         double phase_resistance_milliohm = weapon.motor.phase_resistance_ohm * 1000.0;
         ImGui::TextWrapped("%s", MotorResistanceLabel(weapon.motor.type));
@@ -4188,10 +4560,10 @@ void FusionBundle::Draw(SDL_Window* window, bool& load_requested, bool& apply_re
         const double spinup_seconds = EstimateMotorSpinupSeconds(
           weapon.motor, battery_voltage_, inertia);
         if (spinup_seconds > 0.0)
-          ImGui::TextWrapped("Estimated 0-to-90%% no-load spin-up: %.2f s", spinup_seconds);
+          ImGui::TextWrapped("Estimated 0-to-90%% motor no-load speed spin-up with modeled drag: %.2f s", spinup_seconds);
         else
-          ImGui::TextWrapped("Enter valid battery and motor data and assign weapon bodies to estimate spin-up.");
-        ImGui::TextWrapped("Estimate uses the selected axis and modeled assembly inertia; it excludes battery sag, impacts, and thermal derating.");
+          ImGui::TextWrapped("Enter valid battery and motor data and assign weapon bodies. The selected speed may be unreachable with the current drag values.");
+        ImGui::TextWrapped("Spin-up uses the selected axis and assembly inertia, bearing drag, and the saved air-drag coefficient. The CAD estimate assumes 1.225 kg/m^3 air density, Cd 1.2 for pressure drag, and Cf 0.005 for skin friction. It does not resolve shielding, wakes, or detailed blade airflow. Battery sag, impacts, and thermal derating are excluded.");
       }
       ImGui::PopID();
     }
@@ -4384,6 +4756,7 @@ void FusionBundle::Draw(SDL_Window* window, bool& load_requested, bool& apply_re
 }
 
 void FusionBundle::Clear() {
+  ++drag_calculation_generation_;
   {
     std::lock_guard<std::mutex> lock(dialog_mutex_);
     pending_path_.clear();

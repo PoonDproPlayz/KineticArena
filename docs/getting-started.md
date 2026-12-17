@@ -32,9 +32,10 @@ powershell -ExecutionPolicy Bypass -File .\Standalone\setup.ps1 -NoRun
 ```
 
 The script checks for Git, CMake, and Visual Studio 2022 C++ Build Tools. It
-installs missing tools with WinGet, downloads MuJoCo, configures the C++ build,
-and compiles KineticArena. Windows may ask for permission to install the C++ build
-tools. The first build also downloads SDL and Dear ImGui through CMake.
+installs missing tools with WinGet, downloads MuJoCo, bootstraps vcpkg, builds
+the WebRTC networking dependency, configures the C++ build, and compiles
+KineticArena. Windows may ask for permission to install the C++ build tools. The
+first build downloads SDL, Dear ImGui, and the native WebRTC dependencies.
 
 After setup, launch or rebuild the current source by double-clicking
 `Run CombatSim.bat` in the repository folder. In PowerShell, run it with:

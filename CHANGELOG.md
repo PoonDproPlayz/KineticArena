@@ -3,6 +3,20 @@
 Notable changes to KineticArena releases are listed here. Release-specific
 notes are also included in the GitHub Release description.
 
+## [Unreleased]
+
+### Multiplayer
+
+- Added direct WebRTC internet matches with host-created invites, a native
+  data-channel transport, ICE negotiation through the existing Cloudflare
+  signaling Worker, and automatic transfer of each player's bot bundle.
+- Added a direct-only free STUN configuration. Restrictive NAT/firewall pairs
+  can still require a TURN relay and may fail to connect.
+- Extended Worker rooms to six hours and save its URL in the user's app settings
+  so players can use an invite without deploying the service themselves.
+- Added the static libdatachannel dependency to the Windows setup and release
+  builds, with its third-party notices included in the download ZIP.
+
 ## [v1.1.0] - 2026-11-09
 
 Compared with `v0.1.0`:
